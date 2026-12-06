@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { xdr } from '@stellar/stellar-sdk';
 import pg from 'pg';
+import { readDeliveryEvidence, verifySmokeEvidence,
+  type CapturedEvent, type ReceiverObservation } from '../scripts/smoke-evidence.js';
 import { ingestOnce } from '../src/worker/ingest.js';
 import { claimDeliveries, deliverClaim } from '../src/worker/deliver.js';
 import { encrypt } from '../src/crypto.js';
@@ -36,16 +38,20 @@ test('ingestion commits events, jobs, and checkpoint together while isolating te
   const keyId = randomUUID();
   const key = process.env.ENCRYPTION_KEY ?? '0'.repeat(64);
   const received: string[] = [];
+  const accepted: ReceiverObservation[] = [];
   let calls = 0;
   const server = createServer(async (request, response) => {
     const parts: Buffer[] = [];
     for await (const part of request) parts.push(Buffer.from(part));
     const body = Buffer.concat(parts);
     const id = String(request.headers['soropulse-id']);
+    const payload = JSON.parse(body.toString()) as { event_id: string; delivery_id: string };
     assert.ok(verifyWebhook({ secret, timestamp: String(request.headers['soropulse-timestamp']), deliveryId: id,
-      signature: String(request.headers['soropulse-signature']), body, bodyDeliveryId: JSON.parse(body.toString()).delivery_id }));
+      signature: String(request.headers['soropulse-signature']), body, bodyDeliveryId: payload.delivery_id }));
     received.push(id);
-    response.writeHead(++calls === 1 ? 503 : 202).end();
+    const status = ++calls === 1 ? 503 : 202;
+    if (status === 202) accepted.push({ eventId: payload.event_id, deliveryId: id });
+    response.writeHead(status).end();
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
@@ -111,6 +117,29 @@ test('ingestion commits events, jobs, and checkpoint together while isolating te
     assert.deepEqual(received, [first.id, first.id]);
     const attempts = await pool.query<{ http_status: number }>('SELECT http_status FROM delivery_attempts WHERE delivery_id=$1 ORDER BY attempt_number', [first.id]);
     assert.deepEqual(attempts.rows.map((row) => row.http_status), [503, 202]);
+    const scope = await pool.query<{ subscription_id: string; environment_id: string }>(`
+      SELECT d.subscription_id, e.environment_id FROM deliveries d JOIN captured_events e ON e.id=d.event_id
+      WHERE d.id=$1`, [first.id]);
+    const { subscription_id, environment_id } = scope.rows[0]!;
+    const before = await readDeliveryEvidence(pool, subscription_id);
+    const other = [...firstClaims, ...secondClaims].find((job) =>
+      job.id !== first.id && before.some((row) => row.delivery_id === job.id));
+    assert.ok(other);
+    assert.equal(before.find((row) => row.delivery_id === other.id)?.http_status, null);
+    await deliverClaim(pool, other, devConfig);
+
+    const capturedForSmoke = await pool.query<CapturedEvent>(`
+      SELECT id, network, contract_id, tx_hash, ledger, rpc_event_id
+      FROM captured_events WHERE environment_id=$1 ORDER BY rpc_event_id DESC`, [environment_id]);
+    const evidence = await readDeliveryEvidence(pool, subscription_id);
+    assert.equal(evidence.length, 2);
+    assert.deepEqual(evidence.find((row) => row.delivery_id === first.id), {
+      delivery_id: first.id, event_id: first.event_id, rpc_event_id: first.rpc_event_id, http_status: 202,
+    });
+    assert.notEqual(first.event_id, first.rpc_event_id);
+    const report = verifySmokeEvidence(capturedForSmoke.rows, evidence, accepted);
+    assert.deepEqual(report.map((row) => [row.rpc_event_id, row.http_status, row.processing_receipt]),
+      [...events].reverse().map((event) => [event.id, 202, 'unconfirmed']));
   } finally {
     for (const env of envs) await pool.query('DELETE FROM ingestion_streams WHERE subscription_id IN (SELECT id FROM subscriptions WHERE environment_id=$1)', [env]);
     for (const env of envs) await pool.query(`DELETE FROM delivery_attempts WHERE delivery_id IN
